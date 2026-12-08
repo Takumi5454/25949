@@ -9,7 +9,6 @@
 
 #define LINE_WIDTH 40
 #define BUFFER_SIZE 4096
-#define MAX_UNDO 64
 #define CTRL_D 4
 #define CTRL_G 7
 #define CTRL_R 18
@@ -30,17 +29,13 @@ typedef struct {
     int end_col;
 } Layout;
 
-typedef struct {
-    char data[BUFFER_SIZE];
-    size_t length;
-} Snapshot;
-
-static Snapshot undo_stack[MAX_UNDO];
-static size_t undo_top = 0;
-
 static struct termios saved_termios;
 static volatile sig_atomic_t raw_enabled = 0;
 static int cursor_row = 0; /* screen row of the cursor, counted from the first row of the line */
+
+static char prev_buffer[BUFFER_SIZE];
+static size_t prev_length = 0;
+static int has_undo = 0;
 
 static void restore_terminal(void)
 {
@@ -174,25 +169,11 @@ static void beep(void)
     fflush(stdout);
 }
 
-static void push_undo(const char *buffer, size_t length)
+static void save_undo(const char *buffer, size_t length)
 {
-    if (undo_top == MAX_UNDO) {
-        memmove(&undo_stack[0], &undo_stack[1], (MAX_UNDO - 1) * sizeof(undo_stack[0]));
-        undo_top = MAX_UNDO - 1;
-    }
-    memcpy(undo_stack[undo_top].data, buffer, length);
-    undo_stack[undo_top].length = length;
-    ++undo_top;
-}
-
-static int pop_undo(char *buffer, size_t *length)
-{
-    if (undo_top == 0)
-        return -1;
-    --undo_top;
-    *length = undo_stack[undo_top].length;
-    memcpy(buffer, undo_stack[undo_top].data, *length);
-    return 0;
+    memcpy(prev_buffer, buffer, length);
+    prev_length = length;
+    has_undo = 1;
 }
 
 static void erase_last_word(const char *buffer, size_t *length)
@@ -275,42 +256,51 @@ int main(void)
             fflush(stdout);
             length = 0;
             cursor_row = 0;
-            undo_top = 0;
+            has_undo = 0;
         } else if ((erase_char != _POSIX_VDISABLE && c == erase_char) || c == BACKSPACE || c == DELETE) {
             if (length > 0) {
-                push_undo(buffer, length);
+                save_undo(buffer, length);
                 --length;
                 redraw(buffer, length);
             }
         } else if (kill_char != _POSIX_VDISABLE && c == kill_char) {
             if (length > 0) {
-                push_undo(buffer, length);
+                save_undo(buffer, length);
                 length = 0;
                 redraw(buffer, length);
             }
         } else if (c == CTRL_W) {
             if (length > 0) {
                 /* The spaces after the last word go together with the word. */
-                push_undo(buffer, length);
+                save_undo(buffer, length);
                 erase_last_word(buffer, &length);
                 redraw(buffer, length);
             }
         } else if (c == CTRL_R) {
-            push_undo(buffer, length);
+            char backup[BUFFER_SIZE];
+            size_t backup_len = length;
+
+            memcpy(backup, buffer, length);
             if (repeat_last_word(buffer, &length) == 0) {
+                memcpy(prev_buffer, backup, backup_len);
+                prev_length = backup_len;
+                has_undo = 1;
                 redraw(buffer, length);
             } else {
-                --undo_top;
                 beep();
             }
         } else if (c == CTRL_Z) {
-            if (pop_undo(buffer, &length) == 0)
+            if (has_undo) {
+                memcpy(buffer, prev_buffer, prev_length);
+                length = prev_length;
+                has_undo = 0;
                 redraw(buffer, length);
-            else
+            } else {
                 beep();
+            }
         } else if (c >= ' ' && c < DELETE) {
             if (length < BUFFER_SIZE - 1) {
-                push_undo(buffer, length);
+                save_undo(buffer, length);
                 buffer[length++] = (char)c;
                 redraw(buffer, length);
             } else {
