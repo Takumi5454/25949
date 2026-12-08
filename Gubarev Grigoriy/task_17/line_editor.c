@@ -11,7 +11,9 @@
 #define BUFFER_SIZE 4096
 #define CTRL_D 4
 #define CTRL_G 7
+#define CTRL_R 18
 #define CTRL_W 23
+#define CTRL_Z 26
 #define BACKSPACE 8
 #define DELETE 127
 
@@ -71,8 +73,11 @@ static int enable_raw_mode(void)
         return -1;
     }
     raw = saved_termios;
-    raw.c_lflag &= ~(ECHO | ICANON | IEXTEN); /* IEXTEN: the driver would swallow Ctrl-W itself */
+    raw.c_lflag &= ~(ECHO | ICANON | IEXTEN); /* IEXTEN: the driver would swallow Ctrl-W/Ctrl-R */
     raw.c_iflag &= ~IXON;                     /* Ctrl-S / Ctrl-Q must reach us (and just beep) */
+#ifdef VSUSP
+    raw.c_cc[VSUSP] = _POSIX_VDISABLE;        /* let Ctrl-Z reach read() instead of SIGTSTP */
+#endif
     raw.c_cc[VMIN] = 1;                       /* read() returns after exactly one byte */
     raw.c_cc[VTIME] = 0;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) {
@@ -160,6 +165,42 @@ static void beep(void)
     fflush(stdout);
 }
 
+static void erase_last_word(const char *buffer, size_t *length)
+{
+    while (*length > 0 && buffer[*length - 1] == ' ')
+        --(*length);
+    while (*length > 0 && buffer[*length - 1] != ' ')
+        --(*length);
+}
+
+static int repeat_last_word(char *buffer, size_t *length)
+{
+    size_t end = *length;
+    size_t start;
+    size_t word_len;
+    size_t need_space;
+
+    while (end > 0 && buffer[end - 1] == ' ')
+        --end;
+    if (end == 0)
+        return -1;
+
+    start = end;
+    while (start > 0 && buffer[start - 1] != ' ')
+        --start;
+    word_len = end - start;
+    need_space = (*length > 0 && buffer[*length - 1] != ' ') ? 1 : 0;
+
+    if (*length + need_space + word_len >= BUFFER_SIZE)
+        return -1;
+
+    if (need_space)
+        buffer[(*length)++] = ' ';
+    memcpy(buffer + *length, buffer + start, word_len);
+    *length += word_len;
+    return 0;
+}
+
 int main(void)
 {
     char buffer[BUFFER_SIZE];
@@ -214,13 +255,15 @@ int main(void)
                 length = 0;
                 redraw(buffer, length);
             }
-        } else if (c == CTRL_W) {
+        } else if (c == CTRL_W || c == CTRL_Z) {
             /* The spaces after the last word go together with the word. */
-            while (length > 0 && buffer[length - 1] == ' ')
-                --length;
-            while (length > 0 && buffer[length - 1] != ' ')
-                --length;
+            erase_last_word(buffer, &length);
             redraw(buffer, length);
+        } else if (c == CTRL_R) {
+            if (repeat_last_word(buffer, &length) == 0)
+                redraw(buffer, length);
+            else
+                beep();
         } else if (c >= ' ' && c < DELETE) {
             if (length < BUFFER_SIZE - 1) {
                 buffer[length++] = (char)c;
