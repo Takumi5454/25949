@@ -3,17 +3,17 @@
 #include <stdio.h>
 #include <unistd.h>
 
-static volatile sig_atomic_t beep_count = 0;
-static volatile sig_atomic_t stop = 0;
+volatile sig_atomic_t count = 0;
+volatile sig_atomic_t stop = 0;
 
-static void on_sigint(int sig)
+void on_int(int sig)
 {
     (void)sig;
     write(STDOUT_FILENO, "\a", 1);
-    beep_count++;
+    count++;
 }
 
-static void on_sigquit(int sig)
+void on_quit(int sig)
 {
     (void)sig;
     stop = 1;
@@ -21,20 +21,18 @@ static void on_sigquit(int sig)
 
 int main(void)
 {
-    struct sigaction sa_int = {0};
-    struct sigaction sa_quit = {0};
+    struct sigaction sa = {0};
 
-    sa_int.sa_handler = on_sigint;
-    sa_int.sa_flags = SA_RESTART;
-    sigaction(SIGINT, &sa_int, NULL);
+    sa.sa_handler = on_int;
+    sigaction(SIGINT, &sa, NULL);
 
-    sa_quit.sa_handler = on_sigquit;
-    sigaction(SIGQUIT, &sa_quit, NULL);
+    sa.sa_handler = on_quit;
+    sigaction(SIGQUIT, &sa, NULL);
 
     printf("Press Ctrl+C to beep, Ctrl+\\ to quit.\n");
     while (!stop)
         pause();
 
-    printf("\nTotal beeps: %d\n", (int)beep_count);
+    printf("\nTotal beeps: %d\n", (int)count);
     return 0;
 }
