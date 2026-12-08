@@ -6,10 +6,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int main(int argc, char **argv)
+int main(void)
 {
     int pipefd[2];
-    const char *text = (argc >= 2) ? argv[1] : "Hello World! Mixed Case 123.\n";
 
     if (pipe(pipefd) == -1) {
         perror("pipe");
@@ -24,22 +23,35 @@ int main(int argc, char **argv)
 
     if (pid == 0) {
         char buf[256];
+        char out[256];
         ssize_t n;
 
         close(pipefd[1]);
         while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-            for (ssize_t i = 0; i < n; i++)
-                buf[i] = (char)toupper((unsigned char)buf[i]);
-            write(STDOUT_FILENO, buf, (size_t)n);
+            size_t out_len = 0;
+            for (ssize_t i = 0; i < n; i++) {
+                unsigned char c = (unsigned char)buf[i];
+                /* Ignore special and control characters; keep letters, digits, space, newline. */
+                if (isalpha(c))
+                    out[out_len++] = (char)toupper(c);
+                else if (isdigit(c) || c == ' ' || c == '\n')
+                    out[out_len++] = (char)c;
+            }
+            if (out_len > 0)
+                write(STDOUT_FILENO, out, out_len);
         }
-        if (argc >= 2)
-            write(STDOUT_FILENO, "\n", 1);
         close(pipefd[0]);
         return 0;
     }
 
     close(pipefd[0]);
-    write(pipefd[1], text, strlen(text));
+    printf("Enter text (Ctrl+D to finish):\n");
+    fflush(stdout);
+
+    char line[256];
+    while (fgets(line, sizeof(line), stdin) != NULL)
+        write(pipefd[1], line, strlen(line));
+
     close(pipefd[1]);
     wait(NULL);
     return 0;
