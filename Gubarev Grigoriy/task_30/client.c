@@ -25,16 +25,10 @@ int main(void)
         return 1;
     }
 
-    const char *messages[] = {
-        "Hello World!\n",
-        "This is a Test Message.\n",
-        "Unix domain sockets work!\n"
-    };
-
-    for (size_t i = 0; i < 3; i++) {
-        printf("[CLIENT] Sending: %s", messages[i]);
-        write(fd, messages[i], strlen(messages[i]));
-    }
+    printf("Connected! Type text (Ctrl+D to quit):\n");
+    char line[256];
+    while (fgets(line, sizeof(line), stdin) != NULL)
+        write(fd, line, strlen(line));
 
     close(fd);
     return 0;

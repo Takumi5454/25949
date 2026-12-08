@@ -9,7 +9,7 @@
 
 int main(int argc, char **argv)
 {
-    const char *name = (argc >= 2) ? argv[1] : "Client";
+    const char *name = (argc >= 2) ? argv[1] : NULL;
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd == -1) {
@@ -27,18 +27,16 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    const char *lines[] = {
-        "Hello from client!",
-        "This is a test message.",
-        "Multiplexing works!"
-    };
-
-    for (size_t i = 0; i < 3; i++) {
-        char msg[256];
-        int len = snprintf(msg, sizeof(msg), "[%s] %s\n", name, lines[i]);
-        printf("[CLIENT %s] Sending: %s", name, msg);
-        write(fd, msg, (size_t)len);
-        sleep(1);
+    printf("Connected! Type text (Ctrl+D to quit):\n");
+    char line[256];
+    while (fgets(line, sizeof(line), stdin) != NULL) {
+        if (name) {
+            char msg[300];
+            int len = snprintf(msg, sizeof(msg), "[%s] %s", name, line);
+            write(fd, msg, (size_t)len);
+        } else {
+            write(fd, line, strlen(line));
+        }
     }
 
     close(fd);
