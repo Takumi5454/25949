@@ -1,3 +1,8 @@
+/*
+ * ЗАДАЧА 32 — Много клиентов через POSIX AIO (посимвольно раз в 1 сек)
+ * Клиент 1 (нечётные): маленькая буква -> "peep 1", большая -> молчит.
+ * Клиент 2 (чётные):   большая буква -> "peep 2", маленькая -> молчит.
+ */
 #define _POSIX_C_SOURCE 200809L
 #include <aio.h>
 #include <ctype.h>
@@ -16,8 +21,11 @@
 
 typedef struct {
     int active;
+    int id;
     int fd;
     char ch;
+    int aio_pending;
+    long long next_read_ms;
     struct aiocb cb;
 } Client;
 
@@ -29,15 +37,25 @@ static void on_sigint(int sig)
     stop = 1;
 }
 
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
 static int start_read(Client *c)
 {
     memset(&c->cb, 0, sizeof(c->cb));
     c->cb.aio_fildes = c->fd;
     c->cb.aio_buf = &c->ch;
-    c->cb.aio_nbytes = 1; /* Solaris AIO on sockets works reliably with 1 byte */
+    c->cb.aio_nbytes = 1; /* Solaris AIO на сокетах работает с 1 байтом */
     c->cb.aio_offset = 0;
     c->cb.aio_sigevent.sigev_notify = SIGEV_NONE;
-    return aio_read(&c->cb);
+    if (aio_read(&c->cb) == -1)
+        return -1;
+    c->aio_pending = 1;
+    return 0;
 }
 
 int main(void)
@@ -52,7 +70,6 @@ int main(void)
         return 1;
     }
 
-    /* Non-blocking listen socket so accept() does not block the AIO loop */
     int flags = fcntl(server_fd, F_GETFL, 0);
     fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
 
@@ -76,17 +93,17 @@ int main(void)
 
     Client clients[MAX_CLIENTS];
     memset(clients, 0, sizeof(clients));
-    int active_count = 0;
+    int next_id = 1;
+    struct timespec pause_ts = {0, 10000000L}; /* 10 мс */
 
-    printf("[SERVER] AIO server listening on %s (Ctrl+C to stop)...\n", SOCKET_PATH);
+    printf("[SERVER] AIO server on %s (1 char/sec per client, Ctrl+C to stop)...\n", SOCKET_PATH);
     fflush(stdout);
-
-    struct timespec pause_ts = {0, 10000000L}; /* 10 ms */
 
     while (!stop) {
         int did_work = 0;
+        long long now = now_ms();
 
-        /* 1. Accept any new clients */
+        /* 1. Принимаем новых клиентов */
         for (;;) {
             int cfd = accept(server_fd, NULL, NULL);
             if (cfd == -1) {
@@ -94,7 +111,7 @@ int main(void)
                     perror("accept");
                 break;
             }
-            /* Solaris AIO requires blocking client sockets */
+            /* На Solaris AIO требует блокирующий сокет у клиента */
             int cflags = fcntl(cfd, F_GETFL, 0);
             if (cflags != -1)
                 fcntl(cfd, F_SETFL, cflags & ~O_NONBLOCK);
@@ -112,46 +129,77 @@ int main(void)
             }
 
             clients[slot].active = 1;
+            clients[slot].id = next_id++;
             clients[slot].fd = cfd;
+            clients[slot].aio_pending = 0;
+            clients[slot].next_read_ms = now;
             if (start_read(&clients[slot]) == -1) {
                 perror("aio_read");
                 close(cfd);
                 clients[slot].active = 0;
                 continue;
             }
-            active_count++;
             did_work = 1;
-            printf("[SERVER] Client connected (fd=%d). Total: %d\n", cfd, active_count);
+            printf("[SERVER] Client #%d connected (fd=%d)\n", clients[slot].id, cfd);
             fflush(stdout);
         }
 
-        /* 2. Check completed AIO read requests */
+        /* 2. Проверяем заявки AIO и запускаем новые раз в 1 секунду */
+        now = now_ms();
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (!clients[i].active)
                 continue;
+
+            if (!clients[i].aio_pending) {
+                if (now >= clients[i].next_read_ms) {
+                    if (start_read(&clients[i]) == -1) {
+                        close(clients[i].fd);
+                        clients[i].active = 0;
+                    } else {
+                        did_work = 1;
+                    }
+                }
+                continue;
+            }
 
             int err = aio_error(&clients[i].cb);
             if (err == EINPROGRESS || err == EAGAIN)
                 continue;
 
             did_work = 1;
+            clients[i].aio_pending = 0;
+
             if (err == 0) {
                 ssize_t n = aio_return(&clients[i].cb);
                 if (n > 0) {
-                    char upper = (char)toupper((unsigned char)clients[i].ch);
-                    write(STDOUT_FILENO, &upper, 1);
-                    if (start_read(&clients[i]) == 0)
+                    if (clients[i].ch == '\n' || clients[i].ch == '\r') {
+                        start_read(&clients[i]);
                         continue;
+                    }
+                    unsigned char uc = (unsigned char)clients[i].ch;
+                    if (clients[i].id % 2 == 1) {
+                        /* Клиент 1: маленькие -> peep 1, большие -> молчим */
+                        if (islower(uc)) {
+                            printf("peep 1\n");
+                            fflush(stdout);
+                        }
+                    } else {
+                        /* Клиент 2: большие -> peep 2, маленькие -> молчим */
+                        if (isupper(uc)) {
+                            printf("peep 2\n");
+                            fflush(stdout);
+                        }
+                    }
+                    clients[i].next_read_ms = now + 1000LL; /* следующая заявка через 1 сек */
+                    continue;
                 }
             }
 
-            /* EOF or error: disconnect client */
-            int fd = clients[i].fd;
-            close(fd);
-            clients[i].active = 0;
-            active_count--;
-            printf("[SERVER] Client disconnected (fd=%d). Left: %d\n", fd, active_count);
+            /* Клиент отключился или ошибка */
+            printf("[SERVER] Client #%d disconnected\n", clients[i].id);
             fflush(stdout);
+            close(clients[i].fd);
+            clients[i].active = 0;
         }
 
         if (!did_work)
@@ -160,7 +208,8 @@ int main(void)
 
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].active) {
-            aio_cancel(clients[i].fd, &clients[i].cb);
+            if (clients[i].aio_pending)
+                aio_cancel(clients[i].fd, &clients[i].cb);
             close(clients[i].fd);
         }
     }

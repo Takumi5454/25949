@@ -1,3 +1,8 @@
+/*
+ * ЗАДАЧА 31 — Много клиентов через poll() (посимвольно раз в 1 сек)
+ * Клиент 1 (нечётные): маленькая буква -> "peep 1", большая -> молчит.
+ * Клиент 2 (чётные):   большая буква -> "peep 2", маленькая -> молчит.
+ */
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
 #include <errno.h>
@@ -7,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SOCKET_PATH "./socket"
@@ -18,6 +24,13 @@ static void on_sigint(int sig)
 {
     (void)sig;
     stop = 1;
+}
+
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
 int main(void)
@@ -51,15 +64,25 @@ int main(void)
     }
 
     struct pollfd fds[MAX_CLIENTS + 1];
+    int client_id[MAX_CLIENTS + 1];
+    long long next_read_ms[MAX_CLIENTS + 1];
     nfds_t nfds = 1;
+    int next_id = 1;
+
     fds[0].fd = server_fd;
     fds[0].events = POLLIN;
 
-    printf("[SERVER] Listening on %s (Ctrl+C to stop)...\n", SOCKET_PATH);
+    printf("[SERVER] Poll server on %s (1 char/sec per client, Ctrl+C to stop)...\n", SOCKET_PATH);
     fflush(stdout);
 
     while (!stop) {
-        int ready = poll(fds, nfds, -1);
+        long long now = now_ms();
+
+        /* Включаем POLLIN только тем клиентам, у которых прошла 1 секунда */
+        for (nfds_t i = 1; i < nfds; i++)
+            fds[i].events = (now >= next_read_ms[i]) ? POLLIN : 0;
+
+        int ready = poll(fds, nfds, 100);
         if (ready == -1) {
             if (errno == EINTR)
                 continue;
@@ -67,41 +90,58 @@ int main(void)
             break;
         }
 
-        /* 1. New client connection on listening socket */
+        /* 1. Новый клиент */
         if (fds[0].revents & POLLIN) {
-            int client_fd = accept(server_fd, NULL, NULL);
-            if (client_fd != -1) {
+            int cfd = accept(server_fd, NULL, NULL);
+            if (cfd != -1) {
                 if (nfds < MAX_CLIENTS + 1) {
-                    fds[nfds].fd = client_fd;
+                    fds[nfds].fd = cfd;
                     fds[nfds].events = POLLIN;
                     fds[nfds].revents = 0;
-                    nfds++;
-                    printf("[SERVER] Client connected (fd=%d). Total: %lu\n",
-                           client_fd, (unsigned long)(nfds - 1));
+                    client_id[nfds] = next_id++;
+                    next_read_ms[nfds] = now_ms();
+                    printf("[SERVER] Client #%d connected (fd=%d)\n", client_id[nfds], cfd);
                     fflush(stdout);
+                    nfds++;
                 } else {
-                    close(client_fd);
+                    close(cfd);
                 }
             }
         }
 
-        /* 2. Data or disconnect from connected clients */
+        /* 2. Читаем по 1 символу у готовых клиентов */
+        now = now_ms();
         for (nfds_t i = 1; i < nfds; i++) {
             if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
                 continue;
 
-            char buf[256];
-            ssize_t n = read(fds[i].fd, buf, sizeof(buf));
+            char ch;
+            ssize_t n = read(fds[i].fd, &ch, 1);
             if (n > 0) {
-                for (ssize_t k = 0; k < n; k++)
-                    buf[k] = (char)toupper((unsigned char)buf[k]);
-                write(STDOUT_FILENO, buf, (size_t)n);
+                if (ch == '\n' || ch == '\r')
+                    continue;
+                next_read_ms[i] = now + 1000LL; /* пауза 1 сек для этого клиента */
+                unsigned char uc = (unsigned char)ch;
+                if (client_id[i] % 2 == 1) {
+                    /* Клиент 1: маленькие -> peep 1, большие -> молчим */
+                    if (islower(uc)) {
+                        printf("peep 1\n");
+                        fflush(stdout);
+                    }
+                } else {
+                    /* Клиент 2: большие -> peep 2, маленькие -> молчим */
+                    if (isupper(uc)) {
+                        printf("peep 2\n");
+                        fflush(stdout);
+                    }
+                }
             } else {
-                printf("[SERVER] Client disconnected (fd=%d). Left: %lu\n",
-                       fds[i].fd, (unsigned long)(nfds - 2));
+                printf("[SERVER] Client #%d disconnected\n", client_id[i]);
                 fflush(stdout);
                 close(fds[i].fd);
-                fds[i] = fds[nfds - 1]; /* replace removed slot with the last one */
+                fds[i] = fds[nfds - 1];
+                client_id[i] = client_id[nfds - 1];
+                next_read_ms[i] = next_read_ms[nfds - 1];
                 nfds--;
                 i--;
             }
